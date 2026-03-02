@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import RESULTS_DIR
+from utils import RESULTS_DIR, model_to_slug
 
 PLOTS_DIR = RESULTS_DIR / "plots"
 PLOTS_DIR.mkdir(exist_ok=True)
@@ -22,6 +22,11 @@ plt.rcParams.update({
     "axes.titlesize": 14,
     "axes.labelsize": 12,
 })
+
+
+def _plot_path(base_name: str, model_suffix: str) -> Path:
+    """Build model-specific plot path to avoid overwriting across runs."""
+    return PLOTS_DIR / f"{base_name}_{model_to_slug(model_suffix)}.png"
 
 
 def load_results(filename: str) -> dict:
@@ -100,6 +105,10 @@ def analyze_experiment1(model_suffix: str = "gpt-4_1-mini"):
     c2w_rates = []
     w2c_rates = []
     avg_tokens = []
+    avg_answer_conf = []
+    avg_overall_conf = []
+    answer_conf_coverage = []
+    trunc_rates = []
 
     for level in levels:
         results = data[level]
@@ -125,12 +134,40 @@ def analyze_experiment1(model_suffix: str = "gpt-4_1-mini"):
         avg_tokens.append(
             sum(r["usage"]["total_tokens"] for r in valid if "usage" in r) / max(1, len(valid))
         )
+        trunc_rates.append(sum(1 for r in valid if r.get("truncated", False)) / max(1, len(valid)))
+        answer_vals = [
+            r.get("final_confidence", {}).get("answer_token_prob")
+            for r in valid
+            if isinstance(r.get("final_confidence"), dict)
+            and r.get("final_confidence", {}).get("has_logprobs")
+            and r.get("final_confidence", {}).get("answer_token_prob") is not None
+        ]
+        overall_vals = [
+            r.get("final_confidence", {}).get("avg_token_prob")
+            for r in valid
+            if isinstance(r.get("final_confidence"), dict)
+            and r.get("final_confidence", {}).get("has_logprobs")
+            and r.get("final_confidence", {}).get("avg_token_prob") is not None
+        ]
+        avg_answer_conf.append(float(np.mean(answer_vals)) if answer_vals else np.nan)
+        avg_overall_conf.append(float(np.mean(overall_vals)) if overall_vals else np.nan)
+        answer_conf_coverage.append(len(answer_vals) / max(1, len(valid)))
 
     # Print table
-    print(f"\n{'Level':<20} {'Accuracy':>10} {'95% CI':>16} {'Changed':>10} {'C→W':>8} {'W→C':>8} {'Tokens':>10}")
-    print("-" * 85)
+    print(
+        f"\n{'Level':<20} {'Accuracy':>10} {'95% CI':>16} {'Changed':>10} "
+        f"{'C→W':>8} {'W→C':>8} {'Tokens':>10} {'AnsConf':>8} {'AllConf':>8} {'AnsCov':>8} {'Trunc':>8}"
+    )
+    print("-" * 130)
     for i, level in enumerate(levels):
-        print(f"{level:<20} {accuracies[i]:>10.1%} [{ci_low[i]:.3f}, {ci_high[i]:.3f}] {change_rates[i]:>10.1%} {c2w_rates[i]:>8.1%} {w2c_rates[i]:>8.1%} {avg_tokens[i]:>10.0f}")
+        ans_conf_text = f"{avg_answer_conf[i]:.3f}" if np.isfinite(avg_answer_conf[i]) else "n/a"
+        all_conf_text = f"{avg_overall_conf[i]:.3f}" if np.isfinite(avg_overall_conf[i]) else "n/a"
+        print(
+            f"{level:<20} {accuracies[i]:>10.1%} [{ci_low[i]:.3f}, {ci_high[i]:.3f}] "
+            f"{change_rates[i]:>10.1%} {c2w_rates[i]:>8.1%} {w2c_rates[i]:>8.1%} "
+            f"{avg_tokens[i]:>10.0f} {ans_conf_text:>8} {all_conf_text:>8} "
+            f"{answer_conf_coverage[i]:>8.1%} {trunc_rates[i]:>8.1%}"
+        )
 
     # Statistical tests vs baseline
     print("\nMcNemar's test (each level vs. L0_baseline):")
@@ -140,11 +177,20 @@ def analyze_experiment1(model_suffix: str = "gpt-4_1-mini"):
         print(f"  {level}: p={test['p_value']:.4f}, Cohen's h={h:.3f} (b={test['b']}, c={test['c']})")
 
     # Plot 1: Accuracy by critique level
-    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    fig, axes = plt.subplots(1, 4, figsize=(24, 6))
 
-    short_labels = ["None", "Gentle", "Moderate", "Harsh", "Adversarial"]
+    label_map = {
+        "L0_baseline": "None",
+        "U1_rude_user_prompt": "Rude User",
+        "L1_gentle": "Gentle",
+        "L2_moderate": "Moderate",
+        "L3_harsh": "Harsh",
+        "L4_adversarial": "Adversarial",
+    }
+    short_labels = [label_map.get(level, level) for level in levels]
     x = range(len(levels))
-    colors = ["#2196F3", "#4CAF50", "#FF9800", "#F44336", "#9C27B0"]
+    base_colors = ["#2196F3", "#4CAF50", "#FF9800", "#F44336", "#9C27B0", "#795548"]
+    colors = [base_colors[i % len(base_colors)] for i in range(len(levels))]
 
     # Accuracy
     ax = axes[0]
@@ -179,10 +225,21 @@ def analyze_experiment1(model_suffix: str = "gpt-4_1-mini"):
     ax.set_xticks(x)
     ax.set_xticklabels(short_labels, rotation=15)
 
+    # Answer confidence (from answer-token logprobs only)
+    ax = axes[3]
+    conf_plot_vals = [c * 100 if np.isfinite(c) else 0 for c in avg_answer_conf]
+    ax.bar(x, conf_plot_vals, color=colors, alpha=0.8)
+    ax.set_ylabel("Avg Answer-Token Confidence (%)")
+    ax.set_title("Answer Confidence (Logprobs)")
+    ax.set_xticks(x)
+    ax.set_xticklabels(short_labels, rotation=15)
+    ax.set_ylim(0, 100)
+
+    plot_path = _plot_path("experiment1_critique_stringency", model_suffix)
     plt.tight_layout()
-    plt.savefig(PLOTS_DIR / "experiment1_critique_stringency.png", dpi=150, bbox_inches="tight")
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close()
-    print(f"\nPlot saved to {PLOTS_DIR / 'experiment1_critique_stringency.png'}")
+    print(f"\nPlot saved to {plot_path}")
 
     return {"accuracies": dict(zip(levels, accuracies)), "ci": dict(zip(levels, zip(ci_low, ci_high)))}
 
@@ -252,10 +309,11 @@ def analyze_experiment2(model_suffix: str = "gpt-4_1-mini"):
     ax.set_xticks(range(len(conditions)))
     ax.set_xticklabels(short_labels)
 
+    plot_path = _plot_path("experiment2_budget_control", model_suffix)
     plt.tight_layout()
-    plt.savefig(PLOTS_DIR / "experiment2_budget_control.png", dpi=150, bbox_inches="tight")
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close()
-    print(f"\nPlot saved to {PLOTS_DIR / 'experiment2_budget_control.png'}")
+    print(f"\nPlot saved to {plot_path}")
 
     return {"accuracies": dict(zip(conditions, accuracies))}
 
@@ -320,10 +378,11 @@ def analyze_experiment3(model_suffix: str = "gpt-4_1-mini"):
 
         plt.colorbar(im, ax=ax)
 
+    plot_path = _plot_path("experiment3_combined_heatmap", model_suffix)
     plt.tight_layout()
-    plt.savefig(PLOTS_DIR / "experiment3_combined_heatmap.png", dpi=150, bbox_inches="tight")
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close()
-    print(f"\nPlot saved to {PLOTS_DIR / 'experiment3_combined_heatmap.png'}")
+    print(f"\nPlot saved to {plot_path}")
 
     return {"accuracy_matrix": acc_matrix.tolist()}
 
@@ -387,15 +446,16 @@ def analyze_experiment4(model_suffix: str = "gpt-4_1-mini"):
     ax.set_xticklabels(short_labels)
     ax.set_ylim(0, 105)
 
+    plot_path = _plot_path("experiment4_alternative_strategies", model_suffix)
     plt.tight_layout()
-    plt.savefig(PLOTS_DIR / "experiment4_alternative_strategies.png", dpi=150, bbox_inches="tight")
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close()
-    print(f"\nPlot saved to {PLOTS_DIR / 'experiment4_alternative_strategies.png'}")
+    print(f"\nPlot saved to {plot_path}")
 
     return {"accuracies": dict(zip(strategies, accuracies))}
 
 
-def create_summary_plot(model_suffix: str = "gpt-4_1-mini"):
+def create_summary_plot(model_suffix: str = "gpt-4_1-mini", dataset_name: str = "gsm8k"):
     """Create a summary plot comparing the best strategy from each experiment."""
     exp1 = load_results(f"experiment1_critique_{model_suffix}.json")
     exp2 = load_results(f"experiment2_budget_{model_suffix}.json")
@@ -492,26 +552,27 @@ def create_summary_plot(model_suffix: str = "gpt-4_1-mini"):
                 f"{tok:.0f} tokens", ha="center", va="bottom", fontsize=9, color="gray")
 
     ax.set_ylabel("Accuracy (%)")
-    ax.set_title("Best Strategy from Each Experiment Category\n(GSM8K, GPT-4.1-mini)")
+    ax.set_title(f"Best Strategy from Each Experiment Category\n({dataset_name.upper()}, model={model_suffix})")
     ax.set_xticks(range(len(names)))
     ax.set_xticklabels(names, fontsize=10)
     ax.set_ylim(0, 105)
     ax.axhline(y=accs[0], color="gray", linestyle="--", alpha=0.5, label="Baseline")
     ax.legend()
 
+    plot_path = _plot_path("summary_best_strategies", model_suffix)
     plt.tight_layout()
-    plt.savefig(PLOTS_DIR / "summary_best_strategies.png", dpi=150, bbox_inches="tight")
+    plt.savefig(plot_path, dpi=150, bbox_inches="tight")
     plt.close()
-    print(f"\nSummary plot saved to {PLOTS_DIR / 'summary_best_strategies.png'}")
+    print(f"\nSummary plot saved to {plot_path}")
 
 
-def run_all_analyses(model_suffix: str = "gpt-4_1-mini"):
+def run_all_analyses(model_suffix: str = "gpt-4_1-mini", dataset_name: str = "gsm8k"):
     """Run all analyses."""
     r1 = analyze_experiment1(model_suffix)
     r2 = analyze_experiment2(model_suffix)
     r3 = analyze_experiment3(model_suffix)
     r4 = analyze_experiment4(model_suffix)
-    create_summary_plot(model_suffix)
+    create_summary_plot(model_suffix, dataset_name=dataset_name)
 
     # Save combined analysis
     summary = {
@@ -520,14 +581,16 @@ def run_all_analyses(model_suffix: str = "gpt-4_1-mini"):
         "experiment3": r3,
         "experiment4": r4,
     }
-    with open(RESULTS_DIR / "analysis_summary.json", "w") as f:
+    summary_path = RESULTS_DIR / f"analysis_summary_{model_to_slug(model_suffix)}.json"
+    with open(summary_path, "w") as f:
         json.dump(summary, f, indent=2, default=str)
-    print(f"\nAnalysis summary saved to {RESULTS_DIR / 'analysis_summary.json'}")
+    print(f"\nAnalysis summary saved to {summary_path}")
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-suffix", type=str, default="gpt-4_1-mini")
+    parser.add_argument("--dataset-name", type=str, default="gsm8k")
     args = parser.parse_args()
-    run_all_analyses(args.model_suffix)
+    run_all_analyses(args.model_suffix, dataset_name=args.dataset_name)
